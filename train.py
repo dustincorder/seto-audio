@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from corpus import DATA, SPLITS, TAGS, metadata
 from seto import SPEC, Encoder, MixScorer
+from supervised import attach, dj_groups, encoder_loss
 
 DRIVE = Path("/content/drive/MyDrive/seto-audio")
 
@@ -39,8 +40,18 @@ class Tracks:
 
 
 def mood_metrics(y, pred):
+    direct = np.isnan(y[:, 2])
+    extra = {}
+    if direct.any():
+        errors = pred[direct, :2] - y[direct, :2]
+        extra = dict(
+            deam_tracks=int(direct.sum()),
+            deam_mae=np.abs(errors).mean(0).tolist(),
+            deam_bias=errors.mean(0).tolist(),
+        )
+        y, pred = y[~direct, 2:], pred[~direct, 2:]
     report = {}
-    for name, a, p in zip(TAGS, y.T, pred.T):
+    for name, a, p in zip(list(TAGS)[-y.shape[1] :], y.T, pred.T):
         bins = np.minimum((p * 10).astype(int), 9)
         ece = sum(abs((a - p)[bins == i].sum()) for i in range(10)) / len(a)
         both = len(np.unique(a)) == 2
@@ -53,11 +64,13 @@ def mood_metrics(y, pred):
     valid = [v["ap"] for v in report.values() if v["ap"] is not None]
     if not valid:
         raise ValueError("No evaluable heads")
-    return dict(heads=report, macro_ap=float(np.mean(valid)), tracks=len(y))
+    return dict(heads=report, macro_ap=float(np.mean(valid)), tracks=len(y), **extra)
 
 
 @torch.no_grad()
 def pairs(tracks, encode):
+    if hasattr(tracks, "dj"):
+        return dj_groups(tracks.dj, encode)
     vectors, dsp, full = [], [], []
     for _, path, _, _ in tracks.items:
         with np.load(path) as a:
@@ -141,18 +154,24 @@ def batch_step(model, batch, stage, device):
     if stage == "encoder":
         x, y = batch
         p = model(x.flatten(0, 1).to(device))[1].reshape(len(y), 3, -1)
-        loss = F.binary_cross_entropy(p, y.to(device)[:, None].expand_as(p))
+        loss = encoder_loss(p, y.to(device))
         return loss, (y, p.mean(1).detach().cpu())
     a, b, row = [x.flatten(0, 1).to(device) for x in batch]
     score, sec, style = model(a, b, row[:, :5])
-    loss = (
-        F.binary_cross_entropy(score[:, 0], row[:, 5])
-        + 0.1 * F.smooth_l1_loss(sec[:, 0], row[:, 6])
-        + F.cross_entropy(style, row[:, 7].long())
-    )
+    loss = F.binary_cross_entropy(score[:, 0], row[:, 5])
+    positives = row[:, 5].bool()
+    loss = loss + 0.1 * F.smooth_l1_loss(sec[positives, 0], row[positives, 6])
+    labeled = row[:, 7] >= 0
+    if labeled.any():
+        loss = loss + F.cross_entropy(style[labeled], row[labeled, 7].long())
     return loss, tuple(
         t.detach().reshape(-1, 6).cpu()
-        for t in (score, F.cosine_similarity(a, b), row[:, 8])
+        for t in (
+            score,
+            F.cosine_similarity(a, b),
+            row[:, 8],
+            (sec[:, 0] - row[:, 6]).abs(),
+        )
     )
 
 
@@ -166,6 +185,7 @@ def evaluate(model, data, stage, device):
         return mood_metrics(*(t.numpy() for t in values))
     return dict(
         groups=len(data),
+        duration_mae_sec=float(values[3][:, 0].mean()),
         **{name: ranking(t) for name, t in zip(("model", "boundary", "full"), values)},
     )
 
@@ -242,7 +262,10 @@ def run(encoder_epochs=10, mix_epochs=5):
     torch.manual_seed(9)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     data = {s: Tracks(t) for s, t in metadata().items()}
-    ids = {s: [t[0] for t in ds.items] for s, ds in data.items()}
+    attach(data)
+    ids = {
+        s: [[t[0] for t in ds.items], ds.dj.tran_id.tolist()] for s, ds in data.items()
+    }
     signature = hashlib.sha256(json.dumps([ids, SPEC, TAGS]).encode()).hexdigest()
     encoder = fit("encoder", Encoder(), data, encoder_epochs, DRIVE, signature, device)
     groups = {s: pairs(ds, lambda x: encoder(x.to(device))) for s, ds in data.items()}

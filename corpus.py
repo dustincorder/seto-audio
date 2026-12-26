@@ -89,36 +89,42 @@ def extract():
     frontend = Features()
     sr = SPEC["sample_rate"]
     n = sr * SPEC["window_seconds"]
-    cache = DATA / "features"
-    cache.mkdir(exist_ok=True)
-    for split, tracks in metadata().items():
+    for src, dst in sources():
+        if not src.is_file():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        audio, _ = librosa.load(src, sr=sr, mono=True)
+        if len(audio) < 3 * n:
+            continue
+        starts = sorted(
+            set(
+                [
+                    0,
+                    (len(audio) - n) // 2,
+                    len(audio) - n,
+                    *range(0, len(audio) - n + 1, n),
+                ]
+            )
+        )
+        windows = np.stack([audio[i : i + n] for i in starts])
+        features = frontend(torch.from_numpy(windows)).numpy()
+        np.savez(
+            dst,
+            x=features,
+            core=starts.index((len(audio) - n) // 2),
+            dsp=[describe(windows[i]) for i in (0, -1)],
+            spec=str(SPEC),
+        )
+
+
+def sources():
+    for tracks in metadata().values():
         for key, (path, _, _) in tracks.items():
-            src = DATA / "audio" / path
-            dst = cache / f"{key}.npz"
-            if not src.is_file():
-                continue
-            audio, _ = librosa.load(src, sr=sr, mono=True)
-            if len(audio) < 3 * n:
-                continue
-            starts = sorted(
-                set(
-                    [
-                        0,
-                        (len(audio) - n) // 2,
-                        len(audio) - n,
-                        *range(0, len(audio) - n + 1, n),
-                    ]
-                )
-            )
-            windows = np.stack([audio[i : i + n] for i in starts])
-            features = frontend(torch.from_numpy(windows)).numpy()
-            np.savez(
-                dst,
-                x=features,
-                core=starts.index((len(audio) - n) // 2),
-                dsp=[describe(windows[i]) for i in (0, -1)],
-                spec=str(SPEC),
-            )
+            yield DATA / "audio" / path, DATA / "features" / f"{key}.npz"
+    for name in ("deam", "djmix"):
+        for path in (DATA / name / "audio").glob("*"):
+            if path.suffix.lower() in {".mp3", ".wav", ".flac", ".ogg", ".m4a"}:
+                yield path, DATA / name / "features" / f"{path.stem}.npz"
 
 
 if __name__ == "__main__":
