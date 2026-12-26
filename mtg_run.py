@@ -28,6 +28,15 @@ def check_inputs():
     for src, dst in sources():
         if dst.parent != DATA / "features" or not src.is_file():
             continue
+        if not dst.is_file():
+            # Match the extraction threshold using actual decoded samples.
+            import librosa
+
+            audio, _ = librosa.load(src, sr=SPEC["sample_rate"], mono=True)
+            seconds = len(audio) / SPEC["sample_rate"]
+            if seconds < 3 * SPEC["window_seconds"]:
+                print("Excluded short track", dst.stem, seconds, flush=True)
+                continue
         staged.add(dst.stem)
         if not dst.is_file() or dst.stat().st_mtime < src.stat().st_mtime:
             missing.append(dst.stem)
