@@ -1,0 +1,258 @@
+"""Two-stage Kasane research training. Only local features enter the loaders."""
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+from sklearn.metrics import average_precision_score, roc_auc_score
+from torch.nn import functional as F
+from torch.utils.data import DataLoader, TensorDataset
+
+from corpus import DATA, SPLITS, TAGS, metadata
+from seto import SPEC, Encoder, MixScorer
+
+DRIVE = Path("/content/drive/MyDrive/seto-audio")
+
+
+class Tracks:
+    def __init__(self, tracks):
+        self.items = [
+            (key, DATA / "features" / f"{key}.npz", labels, genres)
+            for key, (_, labels, genres) in tracks.items()
+            if (DATA / "features" / f"{key}.npz").is_file()
+        ]
+        if not self.items:
+            raise ValueError("No authorized features in split")
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        key, path, labels, genres = self.items[i]
+        with np.load(path) as a:
+            if str(a["spec"]) != str(SPEC):
+                raise ValueError(key)
+            x = a["x"]
+            return torch.from_numpy(x[[0, int(a["core"]), -1]]), torch.Tensor(labels)
+
+
+def mood_metrics(y, pred):
+    report = {}
+    for name, a, p in zip(TAGS, y.T, pred.T):
+        bins = np.minimum((p * 10).astype(int), 9)
+        ece = sum(abs((a - p)[bins == i].sum()) for i in range(10)) / len(a)
+        both = len(np.unique(a)) == 2
+        report[name] = dict(
+            roc=float(roc_auc_score(a, p)) if both else None,
+            ap=float(average_precision_score(a, p)) if both else None,
+            ece=float(ece),
+            positives=int(a.sum()),
+        )
+    valid = [v["ap"] for v in report.values() if v["ap"] is not None]
+    if not valid:
+        raise ValueError("No evaluable heads")
+    return dict(heads=report, macro_ap=float(np.mean(valid)), tracks=len(y))
+
+
+@torch.no_grad()
+def pairs(tracks, encode):
+    vectors, dsp, full = [], [], []
+    for _, path, _, _ in tracks.items:
+        with np.load(path) as a:
+            z = torch.cat(
+                [encode(b)[0].cpu() for b in torch.from_numpy(a["x"]).split(16)]
+            )
+            vectors.append(z[[0, -1]])
+            full.append(F.normalize(z.mean(0), dim=0))
+            dsp.append(a["dsp"])
+    dsp = np.array(dsp)
+    vectors, full = torch.stack(vectors), torch.stack(full)
+    groups = []
+    for i, (_, _, labels, genres) in enumerate(tracks.items):
+        bpm, key, db, cv, vocal = dsp[i, 1]
+        b, k, level, variability, mid = dsp[:, 0].T
+        delta = np.abs(b - bpm) / max(bpm, 1)
+        # Relative major pitch classes, then unison or a fifth apart.
+        shift = ((k % 12 + 3 * (k >= 12)) - (key % 12 + 3 * (key >= 12))) % 12
+        compatible = np.isin(shift, [0, 5, 7])
+        gap = np.abs(db - level)
+        pos, neg = [], []
+        for j, (_, _, other, style) in enumerate(tracks.items):
+            if i == j or not genres.intersection(style):
+                continue
+            if (
+                compatible[j]
+                and delta[j] <= 0.08
+                and gap[j] <= 5
+                and np.dot(labels, other)
+            ):
+                pos.append(j)
+            elif delta[j] >= 0.2 or gap[j] >= 10:
+                neg.append(j)
+        if not pos or len(neg) < 5:
+            continue
+        neg.sort(key=lambda j: delta[j] + gap[j] / 20)
+        idx = [pos[i % len(pos)], *neg[:5]]
+        rows = []
+        for j in idx:
+            stable = max(cv, variability[j]) < 0.45
+            style = (
+                0
+                if delta[j] >= 0.2 or gap[j] >= 10
+                else 3
+                if stable and delta[j] < 0.025 and gap[j] < 2
+                else 2
+                if stable
+                else 1
+            )
+            rows.append(
+                [
+                    delta[j],
+                    compatible[j],
+                    gap[j],
+                    vocal,
+                    mid[j],
+                    j == idx[0],
+                    [2, 4, 9, 7][style],
+                    style,
+                    full[i] @ full[j],
+                ]
+            )
+        groups.append(
+            (vectors[i, 1].expand(6, -1), vectors[idx, 0], torch.Tensor(rows))
+        )
+    if not groups:
+        raise ValueError("No eligible proxy groups. Expand the split.")
+    return TensorDataset(*(torch.stack(t) for t in zip(*groups)))
+
+
+def ranking(scores):
+    # Positive is column zero. Count ties against the positive.
+    rank = 1 + (scores[:, 1:] >= scores[:, :1]).sum(1).float()
+    return dict(
+        ndcg5=float(((rank <= 5) / torch.log2(rank + 1)).mean()),
+        mrr=float((1 / rank).mean()),
+    )
+
+
+def batch_step(model, batch, stage, device):
+    if stage == "encoder":
+        x, y = batch
+        p = model(x.flatten(0, 1).to(device))[1].reshape(len(y), 3, -1)
+        loss = F.binary_cross_entropy(p, y.to(device)[:, None].expand_as(p))
+        return loss, (y, p.mean(1).detach().cpu())
+    a, b, row = [x.flatten(0, 1).to(device) for x in batch]
+    score, sec, style = model(a, b, row[:, :5])
+    loss = (
+        F.binary_cross_entropy(score[:, 0], row[:, 5])
+        + 0.1 * F.smooth_l1_loss(sec[:, 0], row[:, 6])
+        + F.cross_entropy(style, row[:, 7].long())
+    )
+    return loss, tuple(
+        t.detach().reshape(-1, 6).cpu()
+        for t in (score, F.cosine_similarity(a, b), row[:, 8])
+    )
+
+
+@torch.no_grad()
+def evaluate(model, data, stage, device):
+    outputs = [
+        batch_step(model, batch, stage, device)[1] for batch in DataLoader(data, 8)
+    ]
+    values = [torch.cat(parts) for parts in zip(*outputs)]
+    if stage == "encoder":
+        return mood_metrics(*(t.numpy() for t in values))
+    return dict(
+        groups=len(data),
+        **{name: ranking(t) for name, t in zip(("model", "boundary", "full"), values)},
+    )
+
+
+def fit(stage, model, data, epochs, folder, signature, device):
+    last, best = folder / "last.pt", folder / "best.pt"
+    model.to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    scheduler = torch.optim.lr_scheduler.StepLR(opt, 5, 0.5)
+    start = step = 0
+    high = -1.0
+    frozen = {}
+    if last.exists():
+        state = torch.load(last, map_location="cpu", weights_only=True)
+        if state["signature"] != signature:
+            raise ValueError(
+                "Different dataset or spec. Preserve existing checkpoints."
+            )
+        if state["stage"] != stage and stage == "encoder":
+            model.load_state_dict(state["encoder"])
+            return model.eval()
+        if state["stage"] == stage:
+            model.load_state_dict(state["model"])
+            opt.load_state_dict(state["optimizer"])
+            scheduler.load_state_dict(state["scheduler"])
+            torch.set_rng_state(state["rng"])
+            if device == "cuda" and state["cuda"] is not None:
+                torch.cuda.set_rng_state(state["cuda"])
+            start, step, high = state["epoch"], state["step"], state["high"]
+            frozen = state.get("encoder", {})
+        else:
+            frozen = torch.load(best, map_location="cpu", weights_only=True)["model"]
+    for epoch in range(start, epochs):
+        model.train()
+        for batch in DataLoader(data["train"], 8, shuffle=True):
+            opt.zero_grad()
+            loss, _ = batch_step(model, batch, stage, device)
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite loss")
+            loss.backward()
+            opt.step()
+            step += 1
+        scheduler.step()
+        report = evaluate(model.eval(), data["validation"], stage, device)
+        metric = report["macro_ap"] if stage == "encoder" else report["model"]["ndcg5"]
+        state = dict(
+            stage=stage,
+            signature=signature,
+            model=model.state_dict(),
+            encoder=frozen,
+            optimizer=opt.state_dict(),
+            scheduler=scheduler.state_dict(),
+            rng=torch.get_rng_state(),
+            cuda=torch.cuda.get_rng_state() if device == "cuda" else None,
+            epoch=epoch + 1,
+            step=step,
+            high=max(high, metric),
+        )
+        if metric > high:
+            torch.save(state, best)
+            high = metric
+        torch.save(state, last)
+        (folder / f"{stage}.json").write_text(json.dumps(report, indent=2))
+    model.load_state_dict(
+        torch.load(best, map_location=device, weights_only=True)["model"]
+    )
+    return model.eval()
+
+
+def run(encoder_epochs=10, mix_epochs=5):
+    if not DRIVE.parent.is_dir():
+        raise RuntimeError("Mount Google Drive first")
+    DRIVE.mkdir(exist_ok=True)
+    torch.manual_seed(9)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data = {s: Tracks(t) for s, t in metadata().items()}
+    ids = {s: [t[0] for t in ds.items] for s, ds in data.items()}
+    signature = hashlib.sha256(json.dumps([ids, SPEC, TAGS]).encode()).hexdigest()
+    encoder = fit("encoder", Encoder(), data, encoder_epochs, DRIVE, signature, device)
+    groups = {s: pairs(ds, lambda x: encoder(x.to(device))) for s, ds in data.items()}
+    mix = fit("mix", MixScorer(), groups, mix_epochs, DRIVE, signature, device)
+    report = {
+        s: dict(
+            mood=evaluate(encoder, data[s], "encoder", device),
+            mix=evaluate(mix, groups[s], "mix", device),
+        )
+        for s in SPLITS[1:]
+    }
+    (DRIVE / "metrics.json").write_text(json.dumps(report, indent=2))
+    return encoder, mix, data, groups

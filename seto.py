@@ -14,7 +14,8 @@ class Features(nn.Module):
 
     def __init__(self):
         super().__init__()
-        keys = "sample_rate n_fft hop_length n_mels f_min f_max mel_scale"
+        keys = "sample_rate n_fft hop_length n_mels f_min f_max mel_scale power center pad_mode normalized norm"
+        assert SPEC["window"] == "hann" and SPEC["log"] == "natural"
         self.mel = MelSpectrogram(**{k: SPEC[k] for k in keys.split()})
 
     def forward(self, x):
