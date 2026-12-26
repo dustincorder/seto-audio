@@ -1,0 +1,15 @@
+{
+  "sample_rate": 16000,
+  "window_seconds": 10,
+  "n_fft": 1024,
+  "hop_length": 320,
+  "n_mels": 96,
+  "f_min": 30,
+  "f_max": 8000,
+  "mel_scale": "htk",
+  "log_floor": 1e-6,
+  "mean": 0.0,
+  "std": 1.0,
+  "embedding_dim": 256,
+  "moods": ["valence", "arousal", "happy", "sad", "relaxed", "aggressive", "danceable", "energetic", "atmospheric", "focused"]
+}
