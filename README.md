@@ -20,7 +20,7 @@ Training runs on **Google Colab with GPU compute units (CU)** with resumable Goo
 - [`AGENTS.md`](AGENTS.md) — rules for automated coding agents (Codex, Claude Code, Gemini, Cursor).
 - [`docs/SPEC.md`](docs/SPEC.md) — tensor contracts, `model_spec.json`, `manifest.json` (Kasane `NeuralModelPack`), evaluation metrics, and Colab workflow.
 
-## Research pretraining
+## Historical 12 kHz research pilot
 
 Use [MTG-Jamendo](https://github.com/MTG/mtg-jamendo-dataset#license)
 (Bogdanov et al., 2019), official mood/theme precomputed Mel archives and
@@ -30,18 +30,22 @@ Jamendo restricts this dataset to non-commercial research and academic use.
 Obtain written permission before commercial use or product integration.
 Keep derived checkpoints private pending license review.
 
-Upload seto.py, model_spec.json and pretrain.py to /content and run
-[the notebook](notebooks/train_seto_audio.ipynb) on a Colab GPU.
-Python 3.11+, PyTorch, matching torchaudio and NumPy are required.
-The pilot uses archive 00. Pass a fixed list of verified archives to
-pretrain.py to expand the cohort. Center crops are held in host memory.
-Resume with the same archive list and a larger total epoch count.
+See [PILOT.md](docs/PILOT.md) for the historical experiment. Its 56-tag
+classifier and frontend are incompatible with the new ten-output workflow.
 
-The temporary classifier uses all source tags, treating absent tags as
-unobserved positives encoded as zero for multilabel BCE. Missing tags may be
-false negatives. No synthetic mood mappings or transition pairs are used.
-The [upstream frontend](https://github.com/MTG/mtg-jamendo-dataset/blob/master/scripts/melspectrograms.py)
-uses 12 kHz Essentia features. Each crop is standardized independently.
-Only the backbone is intended for transfer. Fine-tune and calibrate with
-the 16 kHz frontend before evaluating Kasane's ten outputs. Normalization
-in model_spec.json currently defaults to identity. No release artifacts.
+## Kasane training
+
+Upload seto.py, model_spec.json, corpus.py, train.py and pack.py to /content
+and use [the Colab notebook](notebooks/train_seto_audio.ipynb).
+Use PyTorch and matching torchaudio, librosa, NumPy, scikit-learn,
+ONNX and ONNX Runtime. Run `python -m pytest -q` for CPU smoke tests.
+
+The notebook reads authorized mono or multichannel recordings from
+`/content/data/audio/<PATH from MTG TSV>` or existing matching NPZ caches
+from `/content/data/features`. It fetches metadata only. Use an ephemeral
+runtime. No dataset, ONNX binary or feature cache goes to Drive.
+Resume with the same split, model specification and inputs. Once mix training
+starts, both checkpoint files contain the frozen best encoder alongside
+the scorer. The previous pilot notebook has been replaced.
+
+See [EVAL.md](docs/EVAL.md) for the data mapping, limitations and measurements.
