@@ -89,12 +89,14 @@ def extract():
     frontend = Features()
     sr = SPEC["sample_rate"]
     n = sr * SPEC["window_seconds"]
+    written = short = 0
     for src, dst in sources():
         if not src.is_file():
             continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         audio, _ = librosa.load(src, sr=sr, mono=True)
         if len(audio) < 3 * n:
+            short += 1
             continue
         starts = sorted(
             set(
@@ -115,6 +117,10 @@ def extract():
             dsp=[describe(windows[i]) for i in (0, -1)],
             spec=str(SPEC),
         )
+        written += 1
+    print(
+        f"Features written: {written}. Recordings shorter than {3 * n / sr:g}s: {short}."
+    )
 
 
 def sources():

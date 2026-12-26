@@ -18,14 +18,16 @@ DRIVE = Path("/content/drive/MyDrive/seto-audio")
 
 
 class Tracks:
-    def __init__(self, tracks):
+    def __init__(self, tracks, split="unspecified"):
         self.items = [
             (key, DATA / "features" / f"{key}.npz", labels, genres)
             for key, (_, labels, genres) in tracks.items()
             if (DATA / "features" / f"{key}.npz").is_file()
         ]
         if not self.items:
-            raise ValueError("No authorized features in split")
+            raise ValueError(
+                f"No MTG features in {split}. Expected {DATA}/features/<track_id>.npz"
+            )
 
     def __len__(self):
         return len(self.items)
@@ -255,14 +257,50 @@ def fit(stage, model, data, epochs, folder, signature, device):
     return model.eval()
 
 
+def prepare():
+    """Validate all sources before touching Drive or creating a model."""
+    tracks = metadata()
+    cached = {p.stem for p in (DATA / "features").glob("*.npz") if p.is_file()}
+    counts = {s: len(cached.intersection(rows)) for s, rows in tracks.items()}
+    missing = []
+    print("MTG matched tracks", counts)
+    if not all(counts.values()):
+        missing.append(f"MTG {DATA}/audio/<TSV PATH> or {DATA}/features/<track_id>.npz")
+    for source, key in (("deam", "song_id"), ("djmix", "track_id")):
+        folder = DATA / source
+        n = sum(p.is_file() for p in (folder / "features").glob("*.npz"))
+        print(source, "feature files", n)
+        if not n:
+            missing.append(
+                f"{source} {folder}/audio/<{key}>.* or {folder}/features/<{key}>.npz"
+            )
+    if missing:
+        raise ValueError(
+            "Missing 16 kHz log-Mel inputs. CSV and Parquet annotations alone cannot train Seto. "
+            "Stage recordings and run extract(), or provide matching caches.\n"
+            + "\n".join(missing)
+        )
+    data = {s: Tracks(t, s) for s, t in tracks.items()}
+    attach(data)
+    for name, ds in data.items():
+        known = ds.dj.groupby("track_id_prev").track_id_next.agg(set)
+        candidates = set(ds.dj.track_id_next)
+        if not any(
+            len(candidates - other - {key}) >= 5 for key, other in known.items()
+        ):
+            raise ValueError(
+                f"{name} needs at least one DJ group with five alternative successors"
+            )
+    return data
+
+
 def run(encoder_epochs=10, mix_epochs=5):
+    data = prepare()
     if not DRIVE.parent.is_dir():
         raise RuntimeError("Mount Google Drive first")
     DRIVE.mkdir(exist_ok=True)
     torch.manual_seed(9)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    data = {s: Tracks(t) for s, t in metadata().items()}
-    attach(data)
     ids = {
         s: [[t[0] for t in ds.items], ds.dj.tran_id.tolist()] for s, ds in data.items()
     }

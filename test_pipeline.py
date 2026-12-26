@@ -96,3 +96,22 @@ def test_comparison(tmp_path, monkeypatch):
     )
     assert report["int8"]["test"]["mix"]["groups"] == 2
     assert "macro_ap" in report["fp16"]["validation"]["drop"]
+
+
+def test_annotations_only_fails_before_drive(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(train, "DATA", tmp_path)
+    monkeypatch.setattr(train, "DRIVE", tmp_path / "drive")
+    monkeypatch.setattr(train, "metadata", lambda: {s: {s: None} for s in train.SPLITS})
+    (tmp_path / "deam").mkdir()
+    (tmp_path / "deam/features.csv").touch()
+    with pytest.raises(ValueError, match="Missing 16 kHz") as e:
+        train.run()
+    for path in (
+        "features/<track_id>",
+        "deam/features/<song_id>",
+        "djmix/features/<track_id>",
+    ):
+        assert path in str(e.value)
+    assert not train.DRIVE.exists()

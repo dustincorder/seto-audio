@@ -60,3 +60,12 @@ To reproduce the separate CPU references, run the notebook setup cell
 then `python annotations.py` and `python benchmarks.py` in /content.
 These commands use pandas, pyarrow, huggingface_hub and requests in
 addition to the training dependencies. See the licensing notes in EVAL.md.
+
+The first notebook cell validates feature coverage before Drive is mounted.
+With only the downloaded tables, choose `MODE = "references"` on a CPU
+runtime. This runs the DEAM, DJ and MTG reference benchmarks and skips
+Drive, checkpointing and model export. For `MODE = "train"`, a zero
+count means the cache is absent or its filenames do not match the split.
+The DEAM file `features.csv` contains openSMILE descriptors, not log-Mel
+windows. Re-run setup after adding inputs. Restart the kernel after changing
+an imported Python module.
