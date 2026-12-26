@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+
+# Data & audio (never commit datasets or audio)
+data/
+datasets/
+*.mp3
+*.flac
+*.m4a
+*.opus
+*.ogg
+*.wav
+*.webm
+
+# Weights, checkpoints & exports
+checkpoints/
+runs/
+artifacts/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+*.safetensors
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.tmp
