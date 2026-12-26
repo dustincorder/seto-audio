@@ -69,3 +69,30 @@ count means the cache is absent or its filenames do not match the split.
 The DEAM file `features.csv` contains openSMILE descriptors, not log-Mel
 windows. Re-run setup after adding inputs. Restart the kernel after changing
 an imported Python module.
+
+## MTG-only research run
+
+The notebook now defaults to `MODE = "mtg"`. This standalone option
+needs only MTG split-0 metadata, staged recordings and the Python modules
+including mtg_run.py. The three-source requirement above applies to
+`MODE = "train"`. Under `/content/data/audio`, use the exact paths from
+the TSV files. For example, `04/1219404.low.mp3` is used if
+`04/1219404.mp3` is absent. Existing complete NPZ caches may be reused.
+Run on a fresh VM when changing datasets or frontends. Do not mix
+checkpoints from different experiments in the same Drive folder.
+
+The command-line equivalent after staging metadata and inputs on Colab
+and mounting Drive is
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python -c 'from corpus import extract; extract(resume=True)'
+python -u mtg_run.py
+```
+
+This uses 12 encoder epochs then 20 scorer epochs. It trains all ten
+heads on weak tags and uses proxy transition groups. No DEAM ratings
+or observed DJ transitions enter this mode. Best and last checkpoints,
+comparison.json and the INT8 candidate manifest are in MyDrive/seto-audio.
+Copy /content/data/exports off the VM before shutdown to retain the
+FP32, FP16 and INT8 candidates. This is a private research workflow.

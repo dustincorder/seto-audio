@@ -90,6 +90,7 @@ def export(folder, name, model, inputs, calibration):
         weight_type=QuantType.QInt8,
         op_types_to_quantize=["Conv", "Gemm", "MatMul"],
     )
+    measurements = {}
     for kind, path in paths.items():
         runner = session(path)
         error = 0.0
@@ -108,6 +109,12 @@ def export(folder, name, model, inputs, calibration):
             start = time.perf_counter()
             runner.run(None, feed)
             times.append(1000 * (time.perf_counter() - start))
+        measurements[kind] = dict(
+            sizeBytes=path.stat().st_size,
+            max_abs_diff=error,
+            median_ms=float(np.median(times)),
+            p95_ms=float(np.percentile(times, 95)),
+        )
         print(
             name,
             kind,
@@ -117,6 +124,8 @@ def export(folder, name, model, inputs, calibration):
             "median_ms",
             np.median(times),
         )
+
+    return measurements
 
 
 def smoke(folder):
@@ -161,6 +170,30 @@ if __name__ == "__main__":
         smoke(Path(tmp))
 
 
+def evaluate_cached(enc, scorer, tracks, groups):
+    """Reuse each ONNX boundary prediction on the exact same candidate IDs."""
+    from torch.utils.data import DataLoader, TensorDataset
+    from train import evaluate, mood_metrics
+
+    vectors, probs, labels = [], [], []
+    for x, y in DataLoader(tracks, 4):
+        z, p = enc(x.flatten(0, 1))
+        vectors.append(z.reshape(len(y), 3, -1))
+        probs.append(p.reshape(len(y), 3, -1).mean(1))
+        labels.append(y)
+    z = torch.cat(vectors)
+    left, right = zip(*groups.references)
+    pairs = TensorDataset(
+        z[list(left), 2, None, :].expand(-1, 6, -1),
+        z[torch.tensor(right), 0],
+        groups.tensors[2],
+    )
+    report = evaluate(scorer, pairs, "mix", "cpu")
+    # Full-track similarities are measured once in PyTorch, not recomputed here.
+    report.pop("full")
+    return mood_metrics(torch.cat(labels).numpy(), torch.cat(probs).numpy()), report
+
+
 def compare(encoder, mix, data, groups, folder, license_info=None):
     """Use training inputs for calibration and fixed validation/test groups for evaluation."""
     from torch.utils.data import DataLoader
@@ -177,6 +210,7 @@ def compare(encoder, mix, data, groups, folder, license_info=None):
             labels[:, :, :5].flatten(0, 1).contiguous(),
         )
 
+    performance = {}
     for name, model, ds in [(ENC, encoder, data), (MIX, mix, groups)]:
         sample = inputs(name, next(iter(DataLoader(ds["validation"], 2))))
         batches = DataLoader(ds["train"], 4)
@@ -185,7 +219,7 @@ def compare(encoder, mix, data, groups, folder, license_info=None):
         calibration = (
             tuple(t.numpy() for t in inputs(name, b)) for b in islice(batches, 16)
         )
-        export(folder, name, model, sample, calibration)
+        performance[name] = export(folder, name, model, sample, calibration)
 
     def wrap(path):
         runner = session(path)
@@ -197,14 +231,18 @@ def compare(encoder, mix, data, groups, folder, license_info=None):
 
         return predict
 
-    scores = {}
+    scores = {"performance": performance}
     for kind in ("fp32", "fp16", "int8"):
         root = folder / kind
         enc, scorer = wrap(root / ENC), wrap(root / MIX)
         scores[kind] = {}
         for split in ("validation", "test"):
-            mood = evaluate(enc, data[split], "encoder", "cpu")
-            ranking = evaluate(scorer, pairs(data[split], enc), "mix", "cpu")
+            print("CPU evaluation", kind, split, flush=True)
+            if hasattr(groups[split], "references"):
+                mood, ranking = evaluate_cached(enc, scorer, data[split], groups[split])
+            else:
+                mood = evaluate(enc, data[split], "encoder", "cpu")
+                ranking = evaluate(scorer, pairs(data[split], enc), "mix", "cpu")
             scores[kind][split] = dict(mood=mood, mix=ranking)
             if kind != "fp32":
                 ref = scores["fp32"][split]
