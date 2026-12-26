@@ -83,16 +83,22 @@ def describe(audio):
     ]
 
 
-def extract():
+def extract(resume=False, reverse=False):
     import librosa
 
-    frontend = Features()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    frontend = Features().to(device)
     sr = SPEC["sample_rate"]
     n = sr * SPEC["window_seconds"]
     written = short = 0
-    for src, dst in sources():
+    paths = list(sources())
+    for src, dst in (reversed(paths) if reverse else paths):
         if not src.is_file():
             continue
+        if resume and dst.is_file() and dst.stat().st_mtime >= src.stat().st_mtime:
+            with np.load(dst) as cached:
+                if str(cached["spec"]) == str(SPEC):
+                    continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         audio, _ = librosa.load(src, sr=sr, mono=True)
         if len(audio) < 3 * n:
@@ -109,15 +115,24 @@ def extract():
             )
         )
         windows = np.stack([audio[i : i + n] for i in starts])
-        features = frontend(torch.from_numpy(windows)).numpy()
+        features = torch.cat(
+            [
+                frontend(batch.to(device)).cpu()
+                for batch in torch.from_numpy(windows).split(32)
+            ]
+        ).numpy()
+        temp = dst.with_suffix(".reverse.tmp.npz" if reverse else ".tmp.npz")
         np.savez(
-            dst,
+            temp,
             x=features,
             core=starts.index((len(audio) - n) // 2),
             dsp=[describe(windows[i]) for i in (0, -1)],
             spec=str(SPEC),
         )
+        temp.replace(dst)
         written += 1
+        if written % 50 == 0 or written == 1:
+            print("extracted", written, flush=True)
     print(
         f"Features written: {written}. Recordings shorter than {3 * n / sr:g}s: {short}."
     )
@@ -126,7 +141,10 @@ def extract():
 def sources():
     for tracks in metadata().values():
         for key, (path, _, _) in tracks.items():
-            yield DATA / "audio" / path, DATA / "features" / f"{key}.npz"
+            src = DATA / "audio" / path
+            if src.suffix == ".mp3" and not src.is_file():
+                src = src.with_suffix(".low.mp3")
+            yield src, DATA / "features" / f"{key}.npz"
     for name in ("deam", "djmix"):
         for path in (DATA / name / "audio").glob("*"):
             if path.suffix.lower() in {".mp3", ".wav", ".flac", ".ogg", ".m4a"}:

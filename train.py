@@ -19,6 +19,7 @@ DRIVE = Path("/content/drive/MyDrive/seto-audio")
 
 class Tracks:
     def __init__(self, tracks, split="unspecified"):
+        self.cache = None
         self.items = [
             (key, DATA / "features" / f"{key}.npz", labels, genres)
             for key, (_, labels, genres) in tracks.items()
@@ -32,7 +33,14 @@ class Tracks:
     def __len__(self):
         return len(self.items)
 
+    def preload(self):
+        # Only the three deployment windows. Whole-track windows stay on disk.
+        if self.cache is None:
+            self.cache = [self[i] for i in range(len(self))]
+
     def __getitem__(self, i):
+        if self.cache is not None:
+            return self.cache[i]
         key, path, labels, genres = self.items[i]
         with np.load(path) as a:
             if str(a["spec"]) != str(SPEC):
@@ -85,8 +93,11 @@ def pairs(tracks, encode):
     dsp = np.array(dsp)
     vectors, full = torch.stack(vectors), torch.stack(full)
     groups = []
+    references = []
     for i, (_, _, labels, genres) in enumerate(tracks.items):
         bpm, key, db, cv, vocal = dsp[i, 1]
+        if db <= -60 or not np.isfinite(dsp[i, 1]).all():
+            continue
         b, k, level, variability, mid = dsp[:, 0].T
         delta = np.abs(b - bpm) / max(bpm, 1)
         # Relative major pitch classes, then unison or a fifth apart.
@@ -95,7 +106,12 @@ def pairs(tracks, encode):
         gap = np.abs(db - level)
         pos, neg = [], []
         for j, (_, _, other, style) in enumerate(tracks.items):
-            if i == j or not genres.intersection(style):
+            if (
+                i == j
+                or not genres.intersection(style)
+                or level[j] <= -60
+                or not np.isfinite(dsp[j, 0]).all()
+            ):
                 continue
             if (
                 compatible[j]
@@ -110,6 +126,7 @@ def pairs(tracks, encode):
             continue
         neg.sort(key=lambda j: delta[j] + gap[j] / 20)
         idx = [pos[i % len(pos)], *neg[:5]]
+        references.append((i, idx))
         rows = []
         for j in idx:
             stable = max(cv, variability[j]) < 0.45
@@ -140,7 +157,9 @@ def pairs(tracks, encode):
         )
     if not groups:
         raise ValueError("No eligible proxy groups. Expand the split.")
-    return TensorDataset(*(torch.stack(t) for t in zip(*groups)))
+    result = TensorDataset(*(torch.stack(t) for t in zip(*groups)))
+    result.references = references
+    return result
 
 
 def ranking(scores):
@@ -152,11 +171,14 @@ def ranking(scores):
     )
 
 
-def batch_step(model, batch, stage, device):
+def batch_step(model, batch, stage, device, mtg_only=False):
     if stage == "encoder":
         x, y = batch
         p = model(x.flatten(0, 1).to(device))[1].reshape(len(y), 3, -1)
-        loss = encoder_loss(p, y.to(device))
+        if mtg_only:
+            loss = F.binary_cross_entropy(p, y.to(device)[:, None].expand_as(p))
+        else:
+            loss = encoder_loss(p, y.to(device))
         return loss, (y, p.mean(1).detach().cpu())
     a, b, row = [x.flatten(0, 1).to(device) for x in batch]
     score, sec, style = model(a, b, row[:, :5])
@@ -192,7 +214,7 @@ def evaluate(model, data, stage, device):
     )
 
 
-def fit(stage, model, data, epochs, folder, signature, device):
+def fit(stage, model, data, epochs, folder, signature, device, mtg_only=False):
     last, best = folder / "last.pt", folder / "best.pt"
     model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
@@ -200,6 +222,8 @@ def fit(stage, model, data, epochs, folder, signature, device):
     start = step = 0
     high = -1.0
     frozen = {}
+    encoder_epoch = None
+    history = []
     if last.exists():
         state = torch.load(last, map_location="cpu", weights_only=True)
         if state["signature"] != signature:
@@ -218,13 +242,17 @@ def fit(stage, model, data, epochs, folder, signature, device):
                 torch.cuda.set_rng_state(state["cuda"])
             start, step, high = state["epoch"], state["step"], state["high"]
             frozen = state.get("encoder", {})
+            history = state.get("history", [])
+            encoder_epoch = state.get("encoder_epoch")
         else:
-            frozen = torch.load(best, map_location="cpu", weights_only=True)["model"]
+            selected = torch.load(best, map_location="cpu", weights_only=True)
+            frozen = selected["model"]
+            encoder_epoch = selected["epoch"]
     for epoch in range(start, epochs):
         model.train()
         for batch in DataLoader(data["train"], 8, shuffle=True):
             opt.zero_grad()
-            loss, _ = batch_step(model, batch, stage, device)
+            loss, _ = batch_step(model, batch, stage, device, mtg_only)
             if not torch.isfinite(loss):
                 raise ValueError("Nonfinite loss")
             loss.backward()
@@ -233,8 +261,22 @@ def fit(stage, model, data, epochs, folder, signature, device):
         scheduler.step()
         report = evaluate(model.eval(), data["validation"], stage, device)
         metric = report["macro_ap"] if stage == "encoder" else report["model"]["ndcg5"]
+        history.append(metric)
+        print(
+            stage,
+            epoch + 1,
+            "validation",
+            metric,
+            "best",
+            max(high, metric),
+            flush=True,
+        )
         state = dict(
             stage=stage,
+            history=history,
+            encoder_epoch=encoder_epoch,
+            mtg_only=mtg_only,
+            spec=SPEC,
             signature=signature,
             model=model.state_dict(),
             encoder=frozen,
@@ -250,14 +292,17 @@ def fit(stage, model, data, epochs, folder, signature, device):
             torch.save(state, best)
             high = metric
         torch.save(state, last)
-        (folder / f"{stage}.json").write_text(json.dumps(report, indent=2))
+        # Keep per-stage diagnostics off Drive, including for interrupted runs.
+        log_dir = DATA if folder == DRIVE else folder
+        (log_dir / f"{stage}.json").write_text(json.dumps(report, indent=2))
+
     model.load_state_dict(
         torch.load(best, map_location=device, weights_only=True)["model"]
     )
     return model.eval()
 
 
-def prepare():
+def prepare(mtg_only=False):
     """Validate all sources before touching Drive or creating a model."""
     tracks = metadata()
     cached = {p.stem for p in (DATA / "features").glob("*.npz") if p.is_file()}
@@ -266,7 +311,7 @@ def prepare():
     print("MTG matched tracks", counts)
     if not all(counts.values()):
         missing.append(f"MTG {DATA}/audio/<TSV PATH> or {DATA}/features/<track_id>.npz")
-    for source, key in (("deam", "song_id"), ("djmix", "track_id")):
+    for source, key in () if mtg_only else (("deam", "song_id"), ("djmix", "track_id")):
         folder = DATA / source
         n = sum(p.is_file() for p in (folder / "features").glob("*.npz"))
         print(source, "feature files", n)
@@ -281,6 +326,8 @@ def prepare():
             + "\n".join(missing)
         )
     data = {s: Tracks(t, s) for s, t in tracks.items()}
+    if mtg_only:
+        return data
     attach(data)
     for name, ds in data.items():
         known = ds.dj.groupby("track_id_prev").track_id_next.agg(set)
@@ -294,20 +341,29 @@ def prepare():
     return data
 
 
-def run(encoder_epochs=10, mix_epochs=5):
-    data = prepare()
-    if not DRIVE.parent.is_dir():
+def run(encoder_epochs=10, mix_epochs=5, mtg_only=False, folder=DRIVE):
+    data = prepare(mtg_only)
+    if not folder.parent.is_dir():
         raise RuntimeError("Mount Google Drive first")
-    DRIVE.mkdir(exist_ok=True)
+    folder.mkdir(exist_ok=True)
     torch.manual_seed(9)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     ids = {
-        s: [[t[0] for t in ds.items], ds.dj.tran_id.tolist()] for s, ds in data.items()
+        s: [[t[0] for t in ds.items], [] if mtg_only else ds.dj.tran_id.tolist()]
+        for s, ds in data.items()
     }
     signature = hashlib.sha256(json.dumps([ids, SPEC, TAGS]).encode()).hexdigest()
-    encoder = fit("encoder", Encoder(), data, encoder_epochs, DRIVE, signature, device)
+    for ds in data.values():
+        ds.preload()
+    encoder = fit(
+        "encoder", Encoder(), data, encoder_epochs, folder, signature, device, mtg_only
+    )
+    print("Encoding frozen windows", flush=True)
     groups = {s: pairs(ds, lambda x: encoder(x.to(device))) for s, ds in data.items()}
-    mix = fit("mix", MixScorer(), groups, mix_epochs, DRIVE, signature, device)
+    print("Transition groups", {s: len(g) for s, g in groups.items()}, flush=True)
+    mix = fit(
+        "mix", MixScorer(), groups, mix_epochs, folder, signature, device, mtg_only
+    )
     report = {
         s: dict(
             mood=evaluate(encoder, data[s], "encoder", device),
@@ -315,5 +371,11 @@ def run(encoder_epochs=10, mix_epochs=5):
         )
         for s in SPLITS[1:]
     }
-    (DRIVE / "metrics.json").write_text(json.dumps(report, indent=2))
+    report["training"] = dict(
+        mtg_only=mtg_only,
+        counts={s: len(ds) for s, ds in data.items()},
+        groups={s: len(g) for s, g in groups.items()},
+        signature=signature,
+    )
+    (DATA / "metrics.json").write_text(json.dumps(report, indent=2))
     return encoder, mix, data, groups

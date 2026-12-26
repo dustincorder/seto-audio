@@ -115,3 +115,30 @@ def test_annotations_only_fails_before_drive(tmp_path, monkeypatch):
     ):
         assert path in str(e.value)
     assert not train.DRIVE.exists()
+
+
+def test_low_bitrate_path(tmp_path, monkeypatch):
+    import corpus
+
+    monkeypatch.setattr(corpus, "DATA", tmp_path)
+    monkeypatch.setattr(
+        corpus, "metadata", lambda: {"train": {"track_1": ("01/1.mp3", [], set())}}
+    )
+    path = tmp_path / "audio/01/1.mp3"
+    path.parent.mkdir(parents=True)
+    low = path.with_suffix(".low.mp3")
+    low.touch()
+    assert list(corpus.sources()) == [(low, tmp_path / "features/track_1.npz")]
+    path.touch()
+    assert next(corpus.sources())[0] == path
+
+
+def test_mtg_all_ten_heads():
+    logits = torch.zeros(6, 10, requires_grad=True)
+    x = torch.zeros(2, 3, 1, 1, 1)
+    y = torch.zeros(2, 10)
+    loss, _ = train.batch_step(
+        lambda batch: (None, logits.sigmoid()), (x, y), "encoder", "cpu", mtg_only=True
+    )
+    loss.backward()
+    assert (logits.grad > 0).all()
