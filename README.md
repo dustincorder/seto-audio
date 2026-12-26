@@ -35,17 +35,28 @@ classifier and frontend are incompatible with the new ten-output workflow.
 
 ## Kasane training
 
-Upload seto.py, model_spec.json, corpus.py, train.py and pack.py to /content
+Upload the Python modules and model_spec.json to /content
 and use [the Colab notebook](notebooks/train_seto_audio.ipynb).
 Use PyTorch and matching torchaudio, librosa, NumPy, scikit-learn,
 ONNX and ONNX Runtime. Run `python -m pytest -q` for CPU smoke tests.
 
 The notebook reads authorized mono or multichannel recordings from
 `/content/data/audio/<PATH from MTG TSV>` or existing matching NPZ caches
-from `/content/data/features`. It fetches metadata only. Use an ephemeral
+from `/content/data/features`. It fetches metadata, annotations and descriptors. Use an ephemeral
 runtime. No dataset, ONNX binary or feature cache goes to Drive.
 Resume with the same split, model specification and inputs. Once mix training
 starts, both checkpoint files contain the frozen best encoder alongside
 the scorer. The previous pilot notebook has been replaced.
 
 See [EVAL.md](docs/EVAL.md) for the data mapping, limitations and measurements.
+
+For the multi-source run, stage authorized DEAM and DJ Mix inputs at
+`/content/data/{deam,djmix}/audio/<id>.<extension>`, using DEAM song IDs and
+DJ track IDs respectively. Equivalent NPZ files go in each source's
+`features/` directory. All three sources are required for run(). Missing
+DJ labels do not trigger automatic proxy training.
+
+To reproduce the separate CPU references, run the notebook setup cell
+then `python annotations.py` and `python benchmarks.py` in /content.
+These commands use pandas, pyarrow, huggingface_hub and requests in
+addition to the training dependencies. See the licensing notes in EVAL.md.
