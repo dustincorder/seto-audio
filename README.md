@@ -96,3 +96,14 @@ or observed DJ transitions enter this mode. Best and last checkpoints,
 comparison.json and the INT8 candidate manifest are in MyDrive/seto-audio.
 Copy /content/data/exports off the VM before shutdown to retain the
 FP32, FP16 and INT8 candidates. This is a private research workflow.
+
+## Licensing & Rights Holders
+
+The research model weights published in the Releases of this repository were trained on the [MTG-Jamendo](https://github.com/MTG/mtg-jamendo-dataset#license) dataset (metadata under CC BY-NC-SA 4.0; individual recordings under their respective Creative Commons licenses) strictly for **non-commercial research and testing**.
+
+If you are a rights holder, dataset maintainer, or representative with any questions, licensing concerns, or takedown requests, please open an issue at:
+
+- **GitHub Issues:** https://github.com/dustincorder/seto-audio/issues
+- **Private contact (without a public issue):** use the repository's **Security → Report a vulnerability** form (`https://github.com/dustincorder/seto-audio/security/advisories/new`).
+
+Valid requests will be reviewed promptly, and the affected release artifacts will be removed if requested.
